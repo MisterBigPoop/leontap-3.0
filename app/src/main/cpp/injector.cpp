@@ -1,50 +1,35 @@
 #include <android/log.h>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
+#include <sys/ptrace.h>
+#include <sys/uio.h>
+#include <sys/user.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
-#include "offsets.h"
-#include "esp_data.h"
+#define TAG "LeonTapInject"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
-#define LOG_TAG "LeonTapNative"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-
-struct Vector3 {
-    float x, y, z;
-};
-
-// Сигнатуры Il2Cpp методов (arm64 AAPCS64)
-using FnGetPlayerManager    = void* (*)();
-using FnGetPlayerHP         = int (*)(void* playerController);
-using FnGetMainCameraHolder = void* (*)();
-using FnGetMainCameraComp   = void* (*)(void* playerMainCamera);
-using FnWorldToScreenPoint  = Vector3 (*)(void* camera, Vector3 pos);
-using FnTransformGetPos     = Vector3 (*)(void* transform);
-
-template <typename T>
-static inline T read_mem(uintptr_t addr) {
-    if (addr < 0x10000) return T{};
-    return *reinterpret_cast<T*>(addr);
-}
-
-static uintptr_t find_module_base(const char* lib_name) {
-    FILE* fp = fopen("/proc/self/maps", "r");
+static uintptr_t find_module_base(pid_t pid, const char* mod_name) {
+    char maps_path[64];
+    snprintf(maps_path, sizeof(maps_path), "/proc/%d/maps", pid);
+    FILE* fp = fopen(maps_path, "r");
     if (!fp) return 0;
 
     char line[512];
     uintptr_t base = 0;
-
     while (fgets(line, sizeof(line), fp)) {
-        if (strstr(line, lib_name)) {
-            unsigned long start = 0;
-            if (sscanf(line, "%lx-", &start) == 1) {
-                base = static_cast<uintptr_t>(start);
+        if (strstr(line, mod_name)) {
+            char* dash = strchr(line, '-');
+            if (dash) {
+                *dash = '\0';
+                base = strtoull(line, nullptr, 16);
                 break;
             }
         }
@@ -53,201 +38,139 @@ static uintptr_t find_module_base(const char* lib_name) {
     return base;
 }
 
-static EspFramePacket* map_shared_packet() {
-    int fd = open(ESP_SHARED_PATH, O_RDWR | O_CREAT, 0666);
-    if (fd < 0) return nullptr;
-    fchmod(fd, 0666);
-    if (ftruncate(fd, sizeof(EspFramePacket)) != 0) {
-        close(fd);
-        return nullptr;
-    }
-    void* ptr = mmap(nullptr, sizeof(EspFramePacket), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (ptr == MAP_FAILED) return nullptr;
-    return reinterpret_cast<EspFramePacket*>(ptr);
+static uintptr_t get_remote_addr(pid_t pid, const char* local_lib, uintptr_t remote_base, void* local_sym) {
+    uintptr_t local_base = find_module_base(getpid(), local_lib);
+    if (!local_base || !remote_base || !local_sym) return 0;
+    uintptr_t offset = reinterpret_cast<uintptr_t>(local_sym) - local_base;
+    return remote_base + offset;
 }
 
-static bool world_to_screen(FnWorldToScreenPoint fnW2S, void* camera, const Vector3& world,
-                            float screenH, float& outX, float& outY) {
-    if (!camera || !fnW2S) return false;
-    Vector3 res = fnW2S(camera, world);
-    if (res.z <= 0.01f) return false; // за спиной камеры
-    outX = res.x;
-    outY = screenH - res.y; // Unity Y снизу вверх -> Android Canvas Y сверху вниз
-    return true;
+static int read_mem(pid_t pid, uintptr_t addr, void* buf, size_t len) {
+    struct iovec local{buf, len};
+    struct iovec remote{reinterpret_cast<void*>(addr), len};
+    return process_vm_readv(pid, &local, 1, &remote, 1, 0) == static_cast<ssize_t>(len) ? 0 : -1;
 }
 
-static void* worker_thread(void* arg) {
-    (void)arg;
-    uintptr_t base = 0;
-    while ((base = find_module_base(Offsets::Il2CppLibName)) == 0) {
-        usleep(200000);
-    }
-
-    LOGI("libil2cpp.so base: 0x%lx", static_cast<unsigned long>(base));
-
-    auto fnGetPlayerManager    = reinterpret_cast<FnGetPlayerManager>(base + Offsets::RVA_GetPlayerManager);
-    auto fnGetPlayerHP         = reinterpret_cast<FnGetPlayerHP>(base + Offsets::RVA_GetPlayerHP);
-    auto fnGetMainCameraHolder = reinterpret_cast<FnGetMainCameraHolder>(base + Offsets::RVA_GetMainCameraHolder);
-    auto fnGetMainCameraComp   = reinterpret_cast<FnGetMainCameraComp>(base + Offsets::RVA_GetMainCameraComp);
-    auto fnWorldToScreenPoint  = reinterpret_cast<FnWorldToScreenPoint>(base + Offsets::RVA_WorldToScreenPoint);
-    auto fnTransformGetPos     = reinterpret_cast<FnTransformGetPos>(base + Offsets::RVA_TransformGetPos);
-
-    EspFramePacket* shared = map_shared_packet();
-    if (!shared) {
-        LOGI("Failed to map shared ESP packet");
-        return nullptr;
-    }
-
-    uint32_t seq = 0;
-
-    while (true) {
-        usleep(16000); // ~60 FPS
-
-        void* playerMgr = fnGetPlayerManager();
-        void* camHolder = fnGetMainCameraHolder();
-        if (!playerMgr || !camHolder) {
-            shared->count = 0;
-            continue;
-        }
-
-        void* camera = fnGetMainCameraComp(camHolder);
-        if (!camera) {
-            camera = reinterpret_cast<void*>(
-                read_mem<uintptr_t>(reinterpret_cast<uintptr_t>(camHolder) + Offsets::PlayerMainCamera::Camera)
-            );
-        }
-        if (!camera) {
-            shared->count = 0;
-            continue;
-        }
-
-        // Чтение Dictionary<int, PlayerController> по оффсету 0x20
-        uintptr_t dictPtr = read_mem<uintptr_t>(reinterpret_cast<uintptr_t>(playerMgr) + Offsets::PlayerManager::PlayersDict);
-        if (dictPtr < 0x10000) {
-            shared->count = 0;
-            continue;
-        }
-
-        // Стандартная структура Il2Cpp Dictionary:
-        // entries array = +0x18, count = +0x20; entry size = 24 bytes (hashCode:4, next:4, key:4, pad:4, value:8)
-        uintptr_t entries = read_mem<uintptr_t>(dictPtr + 0x18);
-        int32_t dictCount = read_mem<int32_t>(dictPtr + 0x20);
-        if (entries < 0x10000 || dictCount <= 0 || dictCount > 64) {
-            shared->count = 0;
-            continue;
-        }
-
-        // Первый проход: ищем локального игрока и его команду
-        uint8_t localTeam = 0;
-        for (int i = 0; i < dictCount; ++i) {
-            uintptr_t entryBase = entries + 0x20 + static_cast<uintptr_t>(i) * 24;
-            int32_t hashCode = read_mem<int32_t>(entryBase + 0x0);
-            if (hashCode < 0) continue;
-
-            uintptr_t pc = read_mem<uintptr_t>(entryBase + 0x10);
-            if (pc < 0x10000) continue;
-
-            uintptr_t photonPlayer = read_mem<uintptr_t>(pc + Offsets::PlayerController::PhotonPlayer);
-            if (photonPlayer < 0x10000) continue;
-
-            bool isLocal = read_mem<bool>(photonPlayer + Offsets::PhotonPlayer::IsLocal);
-            if (isLocal) {
-                localTeam = read_mem<uint8_t>(pc + Offsets::PlayerController::Team);
-                break;
-            }
-        }
-
-        // Второй проход: собираем врагов
-        EspFramePacket localFrame{};
-        localFrame.magic = ESP_MAGIC;
-        localFrame.seq = ++seq;
-        localFrame.screenW = shared->screenW > 0 ? shared->screenW : 2400;
-        localFrame.screenH = shared->screenH > 0 ? shared->screenH : 1080;
-
-        int outIdx = 0;
-        float scrH = static_cast<float>(localFrame.screenH);
-
-        for (int i = 0; i < dictCount && outIdx < MAX_ESP_PLAYERS; ++i) {
-            uintptr_t entryBase = entries + 0x20 + static_cast<uintptr_t>(i) * 24;
-            int32_t hashCode = read_mem<int32_t>(entryBase + 0x0);
-            if (hashCode < 0) continue;
-
-            uintptr_t pc = read_mem<uintptr_t>(entryBase + 0x10);
-            if (pc < 0x10000) continue;
-
-            uintptr_t photonPlayer = read_mem<uintptr_t>(pc + Offsets::PlayerController::PhotonPlayer);
-            if (photonPlayer < 0x10000) continue;
-
-            bool isLocal = read_mem<bool>(photonPlayer + Offsets::PhotonPlayer::IsLocal);
-            if (isLocal) continue;
-
-            uint8_t team = read_mem<uint8_t>(pc + Offsets::PlayerController::Team);
-            if (team == 0 || team == 3) continue; // None или Spectator
-            if (localTeam != 0 && team == localTeam) continue; // союзник
-
-            int hp = fnGetPlayerHP(reinterpret_cast<void*>(pc));
-            if (hp <= 0) continue;
-
-            uintptr_t rootTransform = read_mem<uintptr_t>(pc + Offsets::PlayerController::Transform);
-            if (rootTransform < 0x10000) continue;
-
-            Vector3 feetWorld = fnTransformGetPos(reinterpret_cast<void*>(rootTransform));
-            Vector3 headWorld = { feetWorld.x, feetWorld.y + 1.75f, feetWorld.z };
-
-            uintptr_t biped = read_mem<uintptr_t>(pc + Offsets::PlayerController::CharacterBiped);
-            uintptr_t headTf = 0, neckTf = 0, spineTf = 0, lHandTf = 0, rHandTf = 0;
-            if (biped >= 0x10000) {
-                headTf  = read_mem<uintptr_t>(biped + Offsets::BipedMap::Head);
-                neckTf  = read_mem<uintptr_t>(biped + Offsets::BipedMap::Neck);
-                spineTf = read_mem<uintptr_t>(biped + Offsets::BipedMap::Spine2);
-                lHandTf = read_mem<uintptr_t>(biped + Offsets::BipedMap::LeftHand);
-                rHandTf = read_mem<uintptr_t>(biped + Offsets::BipedMap::RightHand);
-
-                if (headTf >= 0x10000) {
-                    headWorld = fnTransformGetPos(reinterpret_cast<void*>(headTf));
-                    headWorld.y += 0.18f;
-                }
-            }
-
-            EspPlayerData item{};
-            if (!world_to_screen(fnWorldToScreenPoint, camera, feetWorld, scrH, item.feetX, item.feetY)) continue;
-            if (!world_to_screen(fnWorldToScreenPoint, camera, headWorld, scrH, item.headX, item.headY)) continue;
-
-            item.valid = 1;
-            item.hp = hp;
-            item.team = team;
-
-            if (neckTf >= 0x10000) {
-                Vector3 p = fnTransformGetPos(reinterpret_cast<void*>(neckTf));
-                world_to_screen(fnWorldToScreenPoint, camera, p, scrH, item.neckX, item.neckY);
-            }
-            if (spineTf >= 0x10000) {
-                Vector3 p = fnTransformGetPos(reinterpret_cast<void*>(spineTf));
-                world_to_screen(fnWorldToScreenPoint, camera, p, scrH, item.spineX, item.spineY);
-            }
-            if (lHandTf >= 0x10000) {
-                Vector3 p = fnTransformGetPos(reinterpret_cast<void*>(lHandTf));
-                world_to_screen(fnWorldToScreenPoint, camera, p, scrH, item.lHandX, item.lHandY);
-            }
-            if (rHandTf >= 0x10000) {
-                Vector3 p = fnTransformGetPos(reinterpret_cast<void*>(rHandTf));
-                world_to_screen(fnWorldToScreenPoint, camera, p, scrH, item.rHandX, item.rHandY);
-            }
-
-            localFrame.players[outIdx++] = item;
-        }
-
-        localFrame.count = outIdx;
-        memcpy(shared, &localFrame, sizeof(EspFramePacket));
-    }
-
-    return nullptr;
+static int write_mem(pid_t pid, uintptr_t addr, const void* buf, size_t len) {
+    struct iovec local{const_cast<void*>(buf), len};
+    struct iovec remote{reinterpret_cast<void*>(addr), len};
+    return process_vm_writev(pid, &local, 1, &remote, 1, 0) == static_cast<ssize_t>(len) ? 0 : -1;
 }
 
-__attribute__((constructor))
-static void on_library_load() {
-    pthread_t tid;
-    pthread_create(&tid, nullptr, worker_thread, nullptr);
-    pthread_detach(tid);
+static int wait_stop(pid_t pid) {
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    return WIFSTOPPED(status) ? 0 : -1;
+}
+
+int inject_library(pid_t pid, const char* so_path) {
+    if (find_module_base(pid, so_path) != 0 || find_module_base(pid, "libleontap.so") != 0) {
+        LOGI("libleontap.so уже загружена в PID %d", pid);
+        return 0;
+    }
+
+    if (ptrace(PTRACE_ATTACH, pid, nullptr, nullptr) < 0) {
+        LOGE("PTRACE_ATTACH failed for %d: %s", pid, strerror(errno));
+        return -1;
+    }
+    if (wait_stop(pid) < 0) {
+        LOGE("wait_stop after attach failed");
+        ptrace(PTRACE_DETACH, pid, nullptr, nullptr);
+        return -1;
+    }
+
+    struct user_pt_regs regs{}, orig_regs{};
+    struct iovec io{};
+    io.iov_base = &regs;
+    io.iov_len = sizeof(regs);
+    if (ptrace(PTRACE_GETREGSET, pid, NT_PRSTATUS, &io) < 0) {
+        LOGE("PTRACE_GETREGSET failed: %s", strerror(errno));
+        ptrace(PTRACE_DETACH, pid, nullptr, nullptr);
+        return -1;
+    }
+    memcpy(&orig_regs, &regs, sizeof(regs));
+
+    uintptr_t remote_dl_base = find_module_base(pid, "libdl.so");
+    if (!remote_dl_base) remote_dl_base = find_module_base(pid, "linker64");
+
+    uintptr_t remote_mmap = get_remote_addr(pid, "libc.so", find_module_base(pid, "libc.so"), reinterpret_cast<void*>(mmap));
+    uintptr_t remote_dlopen = get_remote_addr(pid, "libdl.so", remote_dl_base, reinterpret_cast<void*>(dlopen));
+    if (!remote_dlopen) {
+        remote_dlopen = get_remote_addr(pid, "linker64", remote_dl_base, reinterpret_cast<void*>(dlopen));
+    }
+
+    if (!remote_mmap || !remote_dlopen) {
+        LOGE("Не удалось найти адреса mmap/dlopen в процессе %d", pid);
+        ptrace(PTRACE_SETREGSET, pid, NT_PRSTATUS, &io);
+        ptrace(PTRACE_DETACH, pid, nullptr, nullptr);
+        return -1;
+    }
+
+    // Шаг 1: вызываем mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    // arm64: x0..x5 = args, x8 = syscall/pc, lr(x30) = 0 (вызовет SIGSEGV при возврате)
+    regs = orig_regs;
+    regs.regs[0] = 0;
+    regs.regs[1] = 4096;
+    regs.regs[2] = PROT_READ | PROT_WRITE;
+    regs.regs[3] = MAP_PRIVATE | MAP_ANONYMOUS;
+    regs.regs[4] = static_cast<uint64_t>(-1);
+    regs.regs[5] = 0;
+    regs.regs[30] = 0;
+    regs.pc = remote_mmap;
+
+    ptrace(PTRACE_SETREGSET, pid, NT_PRSTATUS, &io);
+    ptrace(PTRACE_CONT, pid, nullptr, nullptr);
+    waitpid(pid, nullptr, 0);
+
+    ptrace(PTRACE_GETREGSET, pid, NT_PRSTATUS, &io);
+    uintptr_t remote_buf = static_cast<uintptr_t>(regs.regs[0]);
+    if (!remote_buf || remote_buf == static_cast<uintptr_t>(-1)) {
+        LOGE("Remote mmap failed");
+        ptrace(PTRACE_SETREGSET, pid, NT_PRSTATUS, &io);
+        ptrace(PTRACE_DETACH, pid, nullptr, nullptr);
+        return -1;
+    }
+
+    // Записываем путь к .so в выделенную память процесса
+    size_t path_len = strlen(so_path) + 1;
+    if (write_mem(pid, remote_buf, so_path, path_len) < 0) {
+        LOGE("write_mem failed: %s", strerror(errno));
+    }
+
+    // Шаг 2: вызываем dlopen(remote_buf, RTLD_NOW)
+    regs = orig_regs;
+    regs.regs[0] = remote_buf;
+    regs.regs[1] = RTLD_NOW;
+    regs.regs[30] = 0;
+    regs.pc = remote_dlopen;
+
+    ptrace(PTRACE_SETREGSET, pid, NT_PRSTATUS, &io);
+    ptrace(PTRACE_CONT, pid, nullptr, nullptr);
+    waitpid(pid, nullptr, 0);
+
+    ptrace(PTRACE_GETREGSET, pid, NT_PRSTATUS, &io);
+    uintptr_t handle = static_cast<uintptr_t>(regs.regs[0]);
+    LOGI("Remote dlopen handle для %s: 0x%llx", so_path, static_cast<unsigned long long>(handle));
+
+    // Восстанавливаем исходные регистры и отсоединяемся
+    memcpy(&regs, &orig_regs, sizeof(regs));
+    ptrace(PTRACE_SETREGSET, pid, NT_PRSTATUS, &io);
+    ptrace(PTRACE_DETACH, pid, nullptr, nullptr);
+
+    return handle != 0 ? 0 : -1;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        LOGE("Usage: leontap_inject <pid> <so_path>");
+        return 1;
+    }
+    pid_t pid = static_cast<pid_t>(atoi(argv[1]));
+    const char* so_path = argv[2];
+    if (pid <= 0) {
+        LOGE("Invalid PID: %s", argv[1]);
+        return 1;
+    }
+    int res = inject_library(pid, so_path);
+    return res == 0 ? 0 : 2;
 }
