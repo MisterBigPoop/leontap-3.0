@@ -11,12 +11,15 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
 import java.io.DataOutputStream;
+import java.io.InputStreamReader;
 
 public class MainActivity extends Activity {
 
     private static final String TARGET_PKG = "com.b3bl1.standfade";
     private static final String SO_NAME = "libleontap.so";
+    private static final String SHARED_PATH = "/data/local/tmp/leontap_esp.dat";
     private static final int REQ_OVERLAY = 1001;
 
     @Override
@@ -81,13 +84,37 @@ public class MainActivity extends Activity {
         try {
             Process su = Runtime.getRuntime().exec("su");
             DataOutputStream os = new DataOutputStream(su.getOutputStream());
+            BufferedReader reader = new BufferedReader(new InputStreamReader(su.getInputStream()));
 
+            os.writeBytes("touch " + SHARED_PATH + " && chmod 666 " + SHARED_PATH + "\n");
+            os.writeBytes("chcon u:object_r:shell_data_file:s0 " + SHARED_PATH + " 2>/dev/null\n");
             os.writeBytes("export LEONTAP_SO=\"" + soPath + "\"\n");
-            os.writeBytes("for i in $(seq 1 50); do PID=$(pidof " + TARGET_PKG + "); [ -n \"$PID\" ] && break; sleep 0.1; done\n");
-            os.writeBytes("echo \"PID=$PID SO=$LEONTAP_SO\"\n");
+            os.writeBytes("PID=\"\"\n");
+            os.writeBytes("for i in $(seq 1 80); do\n");
+            os.writeBytes("  PID=$(pidof " + TARGET_PKG + ")\n");
+            os.writeBytes("  if [ -n \"$PID\" ]; then break; fi\n");
+            os.writeBytes("  sleep 0.1\n");
+            os.writeBytes("done\n");
+            os.writeBytes("echo \"RESULT_PID=$PID SO=$LEONTAP_SO\"\n");
             os.writeBytes("exit\n");
             os.flush();
-            su.waitFor();
+
+            StringBuilder out = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                out.append(line).append("\n");
+            }
+
+            int exitCode = su.waitFor();
+            final String finalOut = out.toString().trim();
+
+            runOnUiThread(() -> {
+                if (exitCode == 0 && !finalOut.isEmpty()) {
+                    Toast.makeText(this, finalOut, Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, "Root завершился с кодом: " + exitCode, Toast.LENGTH_SHORT).show();
+                }
+            });
         } catch (Exception e) {
             runOnUiThread(() ->
                 Toast.makeText(this, "Ошибка root: " + e.getMessage(), Toast.LENGTH_LONG).show()
