@@ -68,30 +68,33 @@ public class MainActivity extends Activity {
         startService(new Intent(this, OverlayService.class));
 
         Intent launchIntent = getPackageManager().getLaunchIntentForPackage(TARGET_PKG);
-        if (launchIntent == null) {
-            Toast.makeText(this, "Игра не установлена: " + TARGET_PKG, Toast.LENGTH_SHORT).show();
-            return;
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(launchIntent);
         }
 
-        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        startActivity(launchIntent);
-
         String soPath = getApplicationInfo().nativeLibraryDir + "/" + SO_NAME;
-        new Thread(() -> runRootHook(soPath)).start();
+        new Thread(() -> runRootHook(soPath, launchIntent == null)).start();
     }
 
-    private void runRootHook(String soPath) {
+    private void runRootHook(String soPath, boolean needRootLaunch) {
         try {
             Process su = Runtime.getRuntime().exec("su");
             DataOutputStream os = new DataOutputStream(su.getOutputStream());
             BufferedReader reader = new BufferedReader(new InputStreamReader(su.getInputStream()));
 
+            os.writeBytes("pm list packages | grep -q \"" + TARGET_PKG + "\" || { echo \"PKG_NOT_FOUND\"; exit 2; }\n");
             os.writeBytes("touch " + SHARED_PATH + " && chmod 666 " + SHARED_PATH + "\n");
-            os.writeBytes("chcon u:object_r:shell_data_file:s0 " + SHARED_PATH + " 2>/dev/null\n");
+            os.writeBytes("chcon u:object_r:shell_data_file:s0 " + SHARED_PATH + " 2>/dev/null || true\n");
+
+            if (needRootLaunch) {
+                os.writeBytes("monkey -p " + TARGET_PKG + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || am start -n " + TARGET_PKG + "/com.unity3d.player.UnityPlayerActivity >/dev/null 2>&1 || true\n");
+            }
+
             os.writeBytes("export LEONTAP_SO=\"" + soPath + "\"\n");
             os.writeBytes("PID=\"\"\n");
             os.writeBytes("for i in $(seq 1 80); do\n");
-            os.writeBytes("  PID=$(pidof " + TARGET_PKG + ")\n");
+            os.writeBytes("  PID=$(pidof " + TARGET_PKG + " | awk '{print $1}')\n");
             os.writeBytes("  if [ -n \"$PID\" ]; then break; fi\n");
             os.writeBytes("  sleep 0.1\n");
             os.writeBytes("done\n");
@@ -109,10 +112,12 @@ public class MainActivity extends Activity {
             final String finalOut = out.toString().trim();
 
             runOnUiThread(() -> {
-                if (exitCode == 0 && !finalOut.isEmpty()) {
+                if (finalOut.contains("PKG_NOT_FOUND")) {
+                    Toast.makeText(this, "Игра не найдена: " + TARGET_PKG, Toast.LENGTH_SHORT).show();
+                } else if (exitCode == 0 && !finalOut.isEmpty()) {
                     Toast.makeText(this, finalOut, Toast.LENGTH_SHORT).show();
                 } else {
-                    Toast.makeText(this, "Root завершился с кодом: " + exitCode, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "Root код: " + exitCode + " " + finalOut, Toast.LENGTH_SHORT).show();
                 }
             });
         } catch (Exception e) {
