@@ -18,17 +18,31 @@ import android.widget.LinearLayout;
 import android.widget.Switch;
 import android.widget.TextView;
 
+import java.io.File;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
+
 public class OverlayService extends Service {
 
     public static boolean espEnabled = true;
+    public static boolean espBoxes = true;
     public static boolean espLines = true;
-    public static boolean espBones = false;
+    public static boolean espHealth = true;
+    public static boolean espBones = true;
+
+    private static final String SHARED_PATH = "/data/local/tmp/leontap_esp.dat";
+    private static final int ESP_MAGIC = 0x4C544553;
+    private static final int MAX_PLAYERS = 32;
+    private static final int PLAYER_STRUCT_SIZE = 15 * 4; // 60 bytes
+    private static final int PACKET_SIZE = 20 + MAX_PLAYERS * PLAYER_STRUCT_SIZE;
 
     private WindowManager windowManager;
     private View floatingButtonView;
     private View menuPanelView;
     private OverlayCanvasView canvasView;
-
     private boolean menuOpen = false;
 
     @Override
@@ -40,7 +54,6 @@ public class OverlayService extends Service {
     public void onCreate() {
         super.onCreate();
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
-
         createCanvasOverlay();
         createFloatingButton();
         createMenuPanel();
@@ -136,31 +149,16 @@ public class OverlayService extends Service {
         panel.setVisibility(View.GONE);
 
         TextView title = new TextView(this);
-        title.setText("LEON TAP MENU");
+        title.setText("LEON TAP ESP");
         title.setTextColor(Color.parseColor("#7AA2F7"));
         title.setTextSize(16f);
         panel.addView(title);
 
-        Switch swEsp = new Switch(this);
-        swEsp.setText("ESP");
-        swEsp.setTextColor(Color.WHITE);
-        swEsp.setChecked(espEnabled);
-        swEsp.setOnCheckedChangeListener((b, isChecked) -> espEnabled = isChecked);
-        panel.addView(swEsp);
-
-        Switch swLines = new Switch(this);
-        swLines.setText("Линии");
-        swLines.setTextColor(Color.WHITE);
-        swLines.setChecked(espLines);
-        swLines.setOnCheckedChangeListener((b, isChecked) -> espLines = isChecked);
-        panel.addView(swLines);
-
-        Switch swBones = new Switch(this);
-        swBones.setText("Скелет");
-        swBones.setTextColor(Color.WHITE);
-        swBones.setChecked(espBones);
-        swBones.setOnCheckedChangeListener((b, isChecked) -> espBones = isChecked);
-        panel.addView(swBones);
+        panel.addView(makeSwitch("Включить ESP", espEnabled, v -> espEnabled = v));
+        panel.addView(makeSwitch("Боксы", espBoxes, v -> espBoxes = v));
+        panel.addView(makeSwitch("Линии", espLines, v -> espLines = v));
+        panel.addView(makeSwitch("Полоска HP", espHealth, v -> espHealth = v));
+        panel.addView(makeSwitch("Скелет", espBones, v -> espBones = v));
 
         Button closeBtn = new Button(this);
         closeBtn.setText("Скрыть меню");
@@ -180,6 +178,19 @@ public class OverlayService extends Service {
         windowManager.addView(menuPanelView, params);
     }
 
+    private Switch makeSwitch(String label, boolean initial, OnToggle listener) {
+        Switch sw = new Switch(this);
+        sw.setText(label);
+        sw.setTextColor(Color.WHITE);
+        sw.setChecked(initial);
+        sw.setOnCheckedChangeListener((b, isChecked) -> listener.onToggle(isChecked));
+        return sw;
+    }
+
+    private interface OnToggle {
+        void onToggle(boolean checked);
+    }
+
     private void toggleMenu() {
         menuOpen = !menuOpen;
         menuPanelView.setVisibility(menuOpen ? View.VISIBLE : View.GONE);
@@ -194,8 +205,14 @@ public class OverlayService extends Service {
     }
 
     private static class OverlayCanvasView extends View {
-        private final Paint boxPaint = new Paint();
-        private final Paint textPaint = new Paint();
+        private final Paint boxPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint bonePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint hpBgPaint = new Paint();
+        private final Paint hpFillPaint = new Paint();
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        private MappedByteBuffer mappedBuffer;
 
         public OverlayCanvasView(Context context) {
             super(context);
@@ -203,21 +220,104 @@ public class OverlayService extends Service {
             boxPaint.setStyle(Paint.Style.STROKE);
             boxPaint.setStrokeWidth(3f);
 
+            linePaint.setColor(Color.parseColor("#AAFF4A4A"));
+            linePaint.setStrokeWidth(2f);
+
+            bonePaint.setColor(Color.parseColor("#7DCFFF"));
+            bonePaint.setStrokeWidth(2.5f);
+
+            hpBgPaint.setColor(Color.parseColor("#AA000000"));
+            hpFillPaint.setColor(Color.parseColor("#9ECE6A"));
+
             textPaint.setColor(Color.WHITE);
-            textPaint.setTextSize(32f);
+            textPaint.setTextSize(26f);
+        }
+
+        private void ensureMapped() {
+            if (mappedBuffer != null) return;
+            try {
+                File f = new File(SHARED_PATH);
+                if (!f.exists() || f.length() < PACKET_SIZE) return;
+                RandomAccessFile raf = new RandomAccessFile(f, "rw");
+                mappedBuffer = raf.getChannel().map(FileChannel.MapMode.READ_WRITE, 0, PACKET_SIZE);
+                mappedBuffer.order(ByteOrder.LITTLE_ENDIAN);
+            } catch (Exception ignored) {
+            }
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            if (!OverlayService.espEnabled) return;
-
-            // Тестовая рамка-маркер оверлея; сюда подставляются спроецированные координаты врагов
-            canvas.drawText("ESP ACTIVE", 40f, 120f, textPaint);
-            if (OverlayService.espLines) {
-                canvas.drawLine(getWidth() / 2f, getHeight(), getWidth() / 2f, getHeight() / 2f, boxPaint);
+            if (!OverlayService.espEnabled) {
+                postInvalidateOnAnimation();
+                return;
             }
+
+            ensureMapped();
+            if (mappedBuffer != null) {
+                // Передаём актуальные размеры экрана в C++
+                mappedBuffer.putInt(8, getWidth());
+                mappedBuffer.putInt(12, getHeight());
+
+                int magic = mappedBuffer.getInt(0);
+                int count = mappedBuffer.getInt(16);
+
+                if (magic == ESP_MAGIC && count > 0 && count <= MAX_PLAYERS) {
+                    for (int i = 0; i < count; i++) {
+                        int base = 20 + i * PLAYER_STRUCT_SIZE;
+                        int valid = mappedBuffer.getInt(base);
+                        if (valid == 0) continue;
+
+                        int hp = mappedBuffer.getInt(base + 4);
+                        float headX = mappedBuffer.getFloat(base + 12);
+                        float headY = mappedBuffer.getFloat(base + 16);
+                        float feetX = mappedBuffer.getFloat(base + 20);
+                        float feetY = mappedBuffer.getFloat(base + 24);
+                        float neckX = mappedBuffer.getFloat(base + 28);
+                        float neckY = mappedBuffer.getFloat(base + 32);
+                        float spineX = mappedBuffer.getFloat(base + 36);
+                        float spineY = mappedBuffer.getFloat(base + 40);
+                        float lHandX = mappedBuffer.getFloat(base + 44);
+                        float lHandY = mappedBuffer.getFloat(base + 48);
+                        float rHandX = mappedBuffer.getFloat(base + 52);
+                        float rHandY = mappedBuffer.getFloat(base + 56);
+
+                        float h = Math.abs(feetY - headY);
+                        float w = h * 0.45f;
+                        float cx = (headX + feetX) * 0.5f;
+                        float left = cx - w * 0.5f;
+                        float right = cx + w * 0.5f;
+                        float top = Math.min(headY, feetY);
+                        float bottom = Math.max(headY, feetY);
+
+                        if (OverlayService.espBoxes) {
+                            canvas.drawRect(left, top, right, bottom, boxPaint);
+                        }
+
+                        if (OverlayService.espLines) {
+                            canvas.drawLine(getWidth() * 0.5f, getHeight(), cx, bottom, linePaint);
+                        }
+
+                        if (OverlayService.espHealth) {
+                            float hpRatio = Math.max(0f, Math.min(1f, hp / 100f));
+                            float barLeft = left - 10f;
+                            float barRight = left - 4f;
+                            canvas.drawRect(barLeft, top, barRight, bottom, hpBgPaint);
+                            canvas.drawRect(barLeft, bottom - (bottom - top) * hpRatio, barRight, bottom, hpFillPaint);
+                            canvas.drawText(hp + " HP", right + 8f, top + 24f, textPaint);
+                        }
+
+                        if (OverlayService.espBones && neckX > 0 && spineX > 0) {
+                            canvas.drawLine(headX, headY, neckX, neckY, bonePaint);
+                            canvas.drawLine(neckX, neckY, spineX, spineY, bonePaint);
+                            if (lHandX > 0) canvas.drawLine(neckX, neckY, lHandX, lHandY, bonePaint);
+                            if (rHandX > 0) canvas.drawLine(neckX, neckY, rHandX, rHandY, bonePaint);
+                        }
+                    }
+                }
+            }
+
             postInvalidateOnAnimation();
         }
     }
-  }
+}
